@@ -1,0 +1,232 @@
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+#include <math.h>
+
+Adafruit_MPU6050 mpu;
+
+// Hardware pins (Arduino Nano)
+// MPU6050: SDA -> A4, SCL -> A5, VCC -> 5V, GND -> GND
+const byte BUZZER_PIN = 8;   // Passive buzzer
+
+// Change these settings if required
+const float BAD_ANGLE = 15.0;          // Degrees
+const float GOOD_ANGLE = 10.0;         // Recovery threshold
+const unsigned long BAD_DELAY = 5000;  // 5 seconds
+const unsigned long BEEP_MS = 300;     // Beep on/off interval
+const unsigned int BUZZER_FREQ = 2000; // Tone frequency in Hz (try 1000-3000)
+
+// Sensor filtering
+const float FILTER_ALPHA = 0.12;
+
+// Upright reference acceleration vector
+float refX = 0, refY = 0, refZ = 0;
+
+// Filtered current acceleration
+float ax = 0, ay = 0, az = 0;
+
+bool alarmActive = false;
+bool timingBad = false;
+unsigned long badStart = 0;
+unsigned long lastBeep = 0;
+unsigned long lastPrint = 0;
+bool buzzerState = false;
+
+// Turn off buzzer
+void alarmOff() {
+  noTone(BUZZER_PIN);
+  buzzerState = false;
+}
+
+// Get accelerometer readings
+void readAcceleration(float &x, float &y, float &z) {
+  sensors_event_t a, g, temp;
+  mpu.getEvent(&a, &g, &temp);
+
+  x = a.acceleration.x;
+  y = a.acceleration.y;
+  z = a.acceleration.z;
+}
+
+// Calibrate upright posture
+void calibratePosture() {
+  Serial.println();
+  Serial.println(F("CALIBRATION STARTED"));
+  Serial.println(F("Sit or stand upright."));
+  Serial.println(F("Keep sensor still."));
+
+  alarmOff();
+  alarmActive = false;
+  timingBad = false;
+
+  // Allow user to get into position
+  delay(3000);
+
+  refX = 0;
+  refY = 0;
+  refZ = 0;
+
+  const int samples = 120;
+
+  for (int i = 0; i < samples; i++) {
+    float x, y, z;
+    readAcceleration(x, y, z);
+
+    refX += x;
+    refY += y;
+    refZ += z;
+
+    delay(20);
+  }
+
+  refX /= samples;
+  refY /= samples;
+  refZ /= samples;
+
+  float magnitude = sqrt(refX * refX +
+                         refY * refY +
+                         refZ * refZ);
+
+  if (magnitude < 1.0) {
+    Serial.println(F("Calibration failed."));
+    Serial.println(F("Check sensor wiring."));
+    while (true) {
+      alarmOff();
+      delay(1000);
+    }
+  }
+
+  // Normalize the reference vector
+  refX /= magnitude;
+  refY /= magnitude;
+  refZ /= magnitude;
+
+  // Start filter from current measurement
+  readAcceleration(ax, ay, az);
+
+  Serial.println(F("CALIBRATION COMPLETE!"));
+  Serial.println(F("Posture monitoring started."));
+  Serial.println();
+}
+
+// Angle from reference upright position
+float calculateTilt() {
+  float x, y, z;
+  readAcceleration(x, y, z);
+
+  // Low-pass filtering
+  ax += FILTER_ALPHA * (x - ax);
+  ay += FILTER_ALPHA * (y - ay);
+  az += FILTER_ALPHA * (z - az);
+
+  float magnitude = sqrt(ax * ax +
+                         ay * ay +
+                         az * az);
+
+  if (magnitude < 1.0) {
+    return 0.0;
+  }
+
+  // Dot product between current and calibrated gravity vectors
+  float dot = (ax * refX +
+               ay * refY +
+               az * refZ) / magnitude;
+
+  // Avoid floating-point domain errors
+  dot = constrain(dot, -1.0, 1.0);
+
+  return acos(dot) * 180.0 / PI;
+}
+
+void setup() {
+  pinMode(BUZZER_PIN, OUTPUT);
+  alarmOff();
+
+  Serial.begin(115200);
+  Wire.begin();
+
+  Serial.println(F("SMART POSTURE DETECTOR"));
+
+  if (!mpu.begin()) {
+    Serial.println(F("MPU6050 not detected!"));
+    Serial.println(F("Check VCC, GND, SDA(A4), SCL(A5)."));
+
+    // Short beep every second to signal a sensor error
+    while (true) {
+      tone(BUZZER_PIN, BUZZER_FREQ);
+      delay(100);
+      noTone(BUZZER_PIN);
+      delay(900);
+    }
+  }
+
+  mpu.setAccelerometerRange(MPU6050_RANGE_2_G);
+  mpu.setGyroRange(MPU6050_RANGE_250_DEG);
+  mpu.setFilterBandwidth(MPU6050_BAND_10_HZ);
+
+  Serial.println(F("MPU6050 connected."));
+
+  calibratePosture();
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  float tilt = calculateTilt();
+
+  // Starting a bad-posture event
+  if (!alarmActive) {
+    if (tilt >= BAD_ANGLE) {
+      if (!timingBad) {
+        timingBad = true;
+        badStart = now;
+      }
+
+      if (now - badStart >= BAD_DELAY) {
+        alarmActive = true;
+        lastBeep = now;
+        buzzerState = true;
+        tone(BUZZER_PIN, BUZZER_FREQ);
+      }
+    } else {
+      timingBad = false;
+    }
+  }
+
+  // While alert is active: buzzer beeps until posture recovers
+  if (alarmActive) {
+    if (tilt <= GOOD_ANGLE) {
+      alarmActive = false;
+      timingBad = false;
+      alarmOff();
+    } else if (now - lastBeep >= BEEP_MS) {
+      lastBeep = now;
+      buzzerState = !buzzerState;
+
+      if (buzzerState) {
+        tone(BUZZER_PIN, BUZZER_FREQ);
+      } else {
+        noTone(BUZZER_PIN);
+      }
+    }
+  }
+
+  // Display data twice per second
+  if (now - lastPrint >= 500) {
+    lastPrint = now;
+
+    Serial.print(F("Tilt: "));
+    Serial.print(tilt, 1);
+    Serial.print(F(" degrees | "));
+
+    if (alarmActive) {
+      Serial.println(F("BAD POSTURE - ALERT!"));
+    } else if (timingBad) {
+      Serial.println(F("Poor posture detected..."));
+    } else {
+      Serial.println(F("Normal / monitoring"));
+    }
+  }
+
+  delay(20);
+}
